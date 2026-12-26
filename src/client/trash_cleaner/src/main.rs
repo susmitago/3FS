@@ -359,23 +359,39 @@ struct UserContext {
 }
 
 impl UserContext {
-    pub fn new(uid: Uid, gid: Gid) -> UserContext {
+    /// Switches the effective user and group until the context is dropped.
+    /// On error the process keeps the credentials it had.
+    pub fn new(uid: Uid, gid: Gid) -> nix::Result<UserContext> {
         assert_ne!(uid, Uid::from_raw(0));
         assert_ne!(gid, Gid::from_raw(0));
 
         let orig_uid = geteuid();
         let orig_gid = getegid();
 
-        setegid(gid).expect("setegid failed, should be root or has CAP_SETUID");
-        seteuid(uid).expect("seteuid failed, should be root or has CAP_SETGID");
-        UserContext { orig_uid, orig_gid }
+        setegid(gid).map_err(|err| {
+            error!("setegid {} failed, needs root or CAP_SETGID, {}", gid, err);
+            err
+        })?;
+        // From here on, dropping the context restores the group too.
+        let user_ctx = UserContext { orig_uid, orig_gid };
+        seteuid(uid).map_err(|err| {
+            error!("seteuid {} failed, needs root or CAP_SETUID, {}", uid, err);
+            err
+        })?;
+        Ok(user_ctx)
     }
 }
 
 impl Drop for UserContext {
     fn drop(&mut self) {
-        seteuid(self.orig_uid).expect("restore euid failed");
-        setegid(self.orig_gid).expect("restore egid failed");
+        // Going on as the wrong user could delete someone else's files, so stop here.
+        if let Err(err) = seteuid(self.orig_uid).and_then(|_| setegid(self.orig_gid)) {
+            error!(
+                "restore credentials {}:{} failed, {}",
+                self.orig_uid, self.orig_gid, err
+            );
+            abort();
+        }
     }
 }
 
@@ -449,11 +465,11 @@ fn scan_trash<P: AsRef<Path>>(trash_root: &P) -> nix::Result<()> {
             continue;
         }
 
-        // create user context
+        // create user context, without the privilege no other trash can be cleaned either
         let _user_ctx = UserContext::new(
             Uid::from_raw(entry_stat.st_uid),
             Gid::from_raw(entry_stat.st_gid),
-        );
+        )?;
 
         // open trash
         let trash = match Trash::open(entry_stat.st_uid, entry_name, trash_root.join(entry_name)) {
@@ -508,13 +524,34 @@ mod tests {
         let orig_gid = getegid();
         println!("uid: {}, gid {}", geteuid(), getegid());
 
-        let guard1 = UserContext::new(Uid::from_raw(1000), Gid::from_raw(2000));
+        let guard1 = UserContext::new(Uid::from_raw(1000), Gid::from_raw(2000)).unwrap();
         assert_eq!(geteuid(), Uid::from_raw(1000));
         assert_eq!(getegid(), Gid::from_raw(2000));
         drop(guard1);
 
         assert_eq!(geteuid(), orig_uid);
         assert_eq!(getegid(), orig_gid);
+    }
+
+    #[test]
+    fn test_usercontext_without_privilege() {
+        let orig_uid = geteuid();
+        let orig_gid = getegid();
+        if orig_uid.is_root() {
+            return;
+        }
+
+        // Both ids are refused.
+        let ret = UserContext::new(Uid::from_raw(1), Gid::from_raw(1));
+        assert_eq!(ret.err(), Some(nix::errno::Errno::EPERM));
+        assert_eq!((geteuid(), getegid()), (orig_uid, orig_gid));
+
+        // The group is our own and accepted, then the user is refused.
+        if orig_gid != Gid::from_raw(0) {
+            let ret = UserContext::new(Uid::from_raw(1), orig_gid);
+            assert_eq!(ret.err(), Some(nix::errno::Errno::EPERM));
+            assert_eq!((geteuid(), getegid()), (orig_uid, orig_gid));
+        }
     }
 
     #[test]
